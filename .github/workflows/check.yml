@@ -1,24 +1,35 @@
 name: VPN Gate Node Check
 
-# 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
-# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
-# 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
-
 on:
   schedule:
-    - cron: '0 */4 * * *'
+    - cron: '0 */2 * * *'
   workflow_dispatch:
     inputs:
-      max_nodes:
-        description: '最多检测多少个节点 (默认 150 保护 CF 免费额度，0 = 全部)'
+      regions:
+        description: '默认 nodes.txt 导出地区（其它地区仍会自动生成 nodes_all.txt / nodes_地区码.txt）'
+        type: choice
         required: false
-        default: '0'
+        default: 'US,JP,SG,HK'
+        options:
+          - 'US,JP,SG,HK'
+          - 'ALL'
+          - 'KR,TW,JP,SG,HK'
+          - 'GB,DE,FR,NL,US,CA'
+          - 'custom'
+      custom_regions:
+        description: '仅当上方选 custom 时生效：填两位国家码，逗号分隔（如 TW,KR,DE）'
+        required: false
+        default: ''
+      max_nodes:
+        description: '最多检测多少个节点（默认 200 保护 CF 免费额度，0 = 全部）'
+        required: false
+        default: '200'
       concurrency:
-        description: '并发数 (建议 16-24，过高易触发 Worker 限流)'
+        description: '并发数（建议 16-24，过高易触发 Worker 限流）'
         required: false
         default: '20'
       timeout:
-        description: '单节点检测超时 (秒)'
+        description: '单节点检测超时（秒）'
         required: false
         default: '25'
 
@@ -43,29 +54,59 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate worker secret
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
         run: |
-          pip install --upgrade pip
-          pip install requests
+          if [ -z "${DOMAIN}" ]; then
+            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
+            exit 1
+          fi
+          echo "检测域名已配置"
 
       - name: Check Python syntax
         run: python -m py_compile vpngate.py
 
+      - name: Resolve target regions
+        id: regions
+        env:
+          INPUT_REGIONS: ${{ github.event.inputs.regions }}
+          INPUT_CUSTOM: ${{ github.event.inputs.custom_regions }}
+        run: |
+          if [ "${INPUT_REGIONS}" = "custom" ]; then
+            TARGET="${INPUT_CUSTOM}"
+          elif [ -n "${INPUT_REGIONS}" ]; then
+            TARGET="${INPUT_REGIONS}"
+          else
+            TARGET="US,JP,SG,HK"
+          fi
+          if [ "${TARGET}" = "ALL" ]; then
+            INCLUDE=""
+            PRIORITY="US,JP,SG,HK"
+          else
+            INCLUDE="${TARGET}"
+            PRIORITY="${TARGET}"
+          fi
+          echo "include=${INCLUDE}" >> "$GITHUB_OUTPUT"
+          echo "priority=${PRIORITY}" >> "$GITHUB_OUTPUT"
+          echo "Target INCLUDE='${INCLUDE}' PRIORITY='${PRIORITY}'"
+
       - name: Run pipeline
         env:
-          CF_CHECK_URL: ${{ vars.CF_CHECK_URL }}
-          CF_DO_CHECK_URL: ${{ vars.CF_DO_CHECK_URL }}
-          CF_CHECK_TOKEN: ${{ vars.CF_CHECK_TOKEN }}
-          # Worker 自定义域名可选（如果你给 Worker 绑定了自定义域名，例：check.abc.workers.dev）
-          CF_WORKER_HOST: ${{ vars.CF_WORKER_HOST }}
-          # 节点数量多时，将下面默认 '150' 改为 '0' 即可全量检测
+          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
-          CHECK_RETRIES: '1'
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '200' }}
+          CHECK_RETRIES: '2'
           EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
+          PRIORITY_COUNTRIES: ${{ steps.regions.outputs.priority }}
+          INCLUDE_COUNTRIES: ${{ steps.regions.outputs.include }}
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled
@@ -85,7 +126,6 @@ jobs:
           fi
 
           if [ "${status}" = "404" ]; then
-            # 创建站点必须用 POST，且 workflow 构建类型不接受 source 字段
             create=$(curl -sS -o /tmp/pages-create.json -w '%{http_code}' -X POST \
               "${auth[@]}" -H "Content-Type: application/json" \
               -d '{"build_type":"workflow"}' "${api}")
@@ -133,5 +173,8 @@ jobs:
 
       - name: Show site URL
         run: |
-          echo "订阅地址: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
-          echo "仪表盘:   https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          base="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          echo "默认订阅（US/JP/SG/HK）: ${base}/nodes.txt"
+          echo "全部地区订阅:            ${base}/nodes_all.txt"
+          echo "单地区示例:              ${base}/nodes_US.txt | ${base}/nodes_JP.txt | ${base}/nodes_SG.txt | ${base}/nodes_HK.txt"
+          echo "仪表盘:                  ${base}/"

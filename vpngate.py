@@ -88,7 +88,6 @@ DEFAULT_EDGE_HOSTS = [
     "www.visa.com.sg:443",
     "www.csgo.com:443",
     "ip.sb:443",
-    "www.cloudflare-cn.com:443",
     # 8443 优选域名（与 443 交替分配，降低单端口拥堵与封锁风险）
     "saas.sin.fan:8443",
     "cf.090227.xyz:8443",
@@ -381,6 +380,22 @@ class Config:
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
+    priority_countries: tuple[str, ...] = ()
+    include_countries: tuple[str, ...] = ()
+
+    @staticmethod
+    def _parse_country_list(raw: str) -> tuple[str, ...]:
+        value = (raw or "").strip()
+        if not value or value.upper() in ("ALL", "*"):
+            return ()
+        seen: set[str] = set()
+        out: list[str] = []
+        for token in re.split(r"[,;\s]+", value):
+            code = token.strip().upper()
+            if code and code not in seen:
+                seen.add(code)
+                out.append(code)
+        return tuple(out)
 
     @classmethod
     def load(cls) -> "Config":
@@ -429,6 +444,8 @@ class Config:
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
+            priority_countries=cls._parse_country_list(os.environ.get("PRIORITY_COUNTRIES", "")),
+            include_countries=cls._parse_country_list(os.environ.get("INCLUDE_COUNTRIES", "")),
         )
 
 
@@ -733,11 +750,18 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
     return unique
 
 
-def prioritize(nodes: list[Node]) -> list[Node]:
-    """按 Ping 升序、Score 降序预排序，让抽样先测质量更好的节点。"""
+def prioritize(nodes: list[Node], priority_countries: tuple[str, ...] = ()) -> list[Node]:
+    """优先排入指定国家/地区，再按 Ping 升序、Score 降序预排序。"""
+    prio = {c.upper() for c in priority_countries}
     return sorted(
         nodes,
-        key=lambda n: (n.ping is None, n.ping or 0, -(n.score or 0), n.host),
+        key=lambda n: (
+            0 if (prio and (n.country_code or "").upper() in prio) else 1,
+            n.ping is None,
+            n.ping or 0,
+            -(n.score or 0),
+            n.host,
+        ),
     )
 
 
@@ -1180,18 +1204,27 @@ def build_outputs(
     }
 
 
-def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
+def build_nodes_text(
+    data: dict[str, Any],
+    edge_hosts: list[str],
+    cfg: Config,
+    only_countries: tuple[str, ...] | None = None,
+) -> str:
     """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。"""
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
     lines: list[str] = []
     seen_links: set[str] = set()
     index = 0
+    allowed_list = cfg.include_countries if only_countries is None else only_countries
+    allowed = {c.upper() for c in allowed_list}
     ordered = sorted(
         data["countries"].items(),
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
     )
     for code, group in ordered:
+        if allowed and str(code).upper() not in allowed:
+            continue
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         nodes = sorted(
             group["nodes"],
@@ -1271,7 +1304,13 @@ def write_outputs(
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    all_nodes_text = build_nodes_text(data, edge_hosts, cfg, only_countries=())
+    if not nodes_text.strip() and all_nodes_text.strip():
+        log("WEBSITE", "指定地区本次无可用节点，nodes.txt 回退为全部可用地区")
+        nodes_text = all_nodes_text
     data["stats"]["exported_nodes"] = len([line for line in nodes_text.splitlines() if line.strip()])
+    data["stats"]["exported_all_nodes"] = len([line for line in all_nodes_text.splitlines() if line.strip()])
+    data["stats"]["include_countries"] = list(cfg.include_countries)
 
     atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
@@ -1288,6 +1327,14 @@ def write_outputs(
         )
     atomic_write_text(html_path, html)
     atomic_write_text(nodes_path, nodes_text)
+    atomic_write_text(os.path.join(cfg.public_dir, "nodes_all.txt"), all_nodes_text)
+    for code in sorted(data["countries"].keys()):
+        cc = re.sub(r"[^A-Z0-9]", "", str(code).upper())
+        if not cc:
+            continue
+        cc_text = build_nodes_text(data, edge_hosts, cfg, only_countries=(cc,))
+        if cc_text.strip():
+            atomic_write_text(os.path.join(cfg.public_dir, f"nodes_{cc}.txt"), cc_text)
     return data_path, html_path, nodes_path, nodes_text
 
 
@@ -1361,7 +1408,11 @@ def main() -> None:
     if sstp_count == 0:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
-    unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    unique_nodes = prioritize(dedupe_nodes(sstp_nodes), cfg.priority_countries)
+    if cfg.priority_countries:
+        log("CONFIG", f"优先检测地区: {', '.join(cfg.priority_countries)}")
+    if cfg.include_countries:
+        log("CONFIG", f"默认订阅 nodes.txt 过滤地区: {', '.join(cfg.include_countries)}（全量另存 nodes_all.txt）")
     total_unique = len(unique_nodes)
     if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
