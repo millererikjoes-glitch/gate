@@ -382,6 +382,8 @@ class Config:
     merge_mirror: bool = True
     priority_countries: tuple[str, ...] = ()
     include_countries: tuple[str, ...] = ()
+    max_latency_ms: int = 0
+    sort_by_latency: bool = False
 
     @staticmethod
     def _parse_country_list(raw: str) -> tuple[str, ...]:
@@ -446,6 +448,8 @@ class Config:
             merge_mirror=_env_bool("MERGE_MIRROR", True),
             priority_countries=cls._parse_country_list(os.environ.get("PRIORITY_COUNTRIES", "")),
             include_countries=cls._parse_country_list(os.environ.get("INCLUDE_COUNTRIES", "")),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 0, minimum=0),
+            sort_by_latency=_env_bool("SORT_BY_LATENCY", False),
         )
 
 
@@ -1209,6 +1213,7 @@ def build_nodes_text(
     edge_hosts: list[str],
     cfg: Config,
     only_countries: tuple[str, ...] | None = None,
+    ignore_max_latency: bool = False,
 ) -> str:
     """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。"""
     if not edge_hosts:
@@ -1222,12 +1227,20 @@ def build_nodes_text(
         data["countries"].items(),
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
     )
+    max_lat = 0 if ignore_max_latency else cfg.max_latency_ms
+    candidates: list[tuple[str, str, dict[str, Any]]] = []
     for code, group in ordered:
         if allowed and str(code).upper() not in allowed:
             continue
         name = COUNTRY_ZH.get(code) or group.get("name") or code
+        raw_nodes = group["nodes"]
+        if max_lat > 0:
+            raw_nodes = [
+                n for n in raw_nodes
+                if n.get("latency_ms") is not None and int(n["latency_ms"]) <= max_lat
+            ]
         nodes = sorted(
-            group["nodes"],
+            raw_nodes,
             key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
         )
         residential = [n for n in nodes if n.get("residential") == "residential"]
@@ -1242,47 +1255,60 @@ def build_nodes_text(
             if cfg.max_datacenter_per_country == 0
             else others[: cfg.max_datacenter_per_country]
         )
-        chosen = res_picked + other_picked
-        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
-        for node in chosen:
-            link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-            if link in seen_links:
-                continue
-            seen_links.add(link)
-            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
-            counters[kind_key] += 1
-            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+        for node in (res_picked + other_picked):
+            candidates.append((str(code), name, node))
 
-            latency = node.get("latency_ms")
-            is_fast = latency is not None and latency <= cfg.fast_latency_ms
-            copies = cfg.edge_per_node if (kind_key == "residential" or is_fast) else 1
-            copies = max(1, min(copies, len(edge_hosts)))
+    if cfg.sort_by_latency:
+        candidates.sort(
+            key=lambda item: (
+                item[2].get("latency_ms") is None,
+                item[2].get("latency_ms") or 0,
+                item[2].get("residential") != "residential",
+                item[0],
+            )
+        )
 
-            # 优先为同一节点挑选不同优选域名，避免 443/8443 重复绑定到同一个域名上
-            used_hosts: set[str] = set()
-            picked_entries: list[str] = []
-            scanned = 0
-            while len(picked_entries) < copies and scanned < len(edge_hosts):
-                candidate = edge_hosts[index % len(edge_hosts)]
-                index += 1
-                scanned += 1
-                cand_host, _ = split_host_port(candidate, 443)
-                if cand_host not in used_hosts:
-                    used_hosts.add(cand_host)
-                    picked_entries.append(candidate)
+    counters_by_country: dict[str, dict[str, int]] = {}
+    for code, name, node in candidates:
+        link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+        if link in seen_links:
+            continue
+        seen_links.add(link)
+        counters = counters_by_country.setdefault(code, {"residential": 0, "datacenter": 0, "unknown": 0})
+        kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
+        counters[kind_key] += 1
+        kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
 
-            fallback_scanned = 0
-            while len(picked_entries) < copies and fallback_scanned < len(edge_hosts):
-                candidate = edge_hosts[index % len(edge_hosts)]
-                index += 1
-                fallback_scanned += 1
-                if candidate not in picked_entries:
-                    picked_entries.append(candidate)
+        latency = node.get("latency_ms")
+        is_fast = latency is not None and latency <= cfg.fast_latency_ms
+        copies = cfg.edge_per_node if (kind_key == "residential" or is_fast) else 1
+        copies = max(1, min(copies, len(edge_hosts)))
 
-            for line_idx, entry in enumerate(picked_entries, start=1):
-                suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
-                remark = sanitize_remark(f"{name}-{kind}-{counters[kind_key]:02d}{suffix}")
-                lines.append(f"{entry}#{remark}${link}")
+        # 优先为同一节点挑选不同优选域名，避免 443/8443 重复绑定到同一个域名上
+        used_hosts: set[str] = set()
+        picked_entries: list[str] = []
+        scanned = 0
+        while len(picked_entries) < copies and scanned < len(edge_hosts):
+            candidate = edge_hosts[index % len(edge_hosts)]
+            index += 1
+            scanned += 1
+            cand_host, _ = split_host_port(candidate, 443)
+            if cand_host not in used_hosts:
+                used_hosts.add(cand_host)
+                picked_entries.append(candidate)
+
+        fallback_scanned = 0
+        while len(picked_entries) < copies and fallback_scanned < len(edge_hosts):
+            candidate = edge_hosts[index % len(edge_hosts)]
+            index += 1
+            fallback_scanned += 1
+            if candidate not in picked_entries:
+                picked_entries.append(candidate)
+
+        for line_idx, entry in enumerate(picked_entries, start=1):
+            suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
+            remark = sanitize_remark(f"{name}-{kind}-{counters[kind_key]:02d}{suffix}")
+            lines.append(f"{entry}#{remark}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -1304,13 +1330,20 @@ def write_outputs(
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    if not nodes_text.strip() and cfg.max_latency_ms > 0:
+        log("WEBSITE", f"延迟阈值 {cfg.max_latency_ms}ms 下指定地区无节点，放宽延迟限制重试")
+        nodes_text = build_nodes_text(data, edge_hosts, cfg, ignore_max_latency=True)
     all_nodes_text = build_nodes_text(data, edge_hosts, cfg, only_countries=())
+    if not all_nodes_text.strip() and cfg.max_latency_ms > 0:
+        all_nodes_text = build_nodes_text(data, edge_hosts, cfg, only_countries=(), ignore_max_latency=True)
     if not nodes_text.strip() and all_nodes_text.strip():
         log("WEBSITE", "指定地区本次无可用节点，nodes.txt 回退为全部可用地区")
         nodes_text = all_nodes_text
     data["stats"]["exported_nodes"] = len([line for line in nodes_text.splitlines() if line.strip()])
     data["stats"]["exported_all_nodes"] = len([line for line in all_nodes_text.splitlines() if line.strip()])
     data["stats"]["include_countries"] = list(cfg.include_countries)
+    data["stats"]["max_latency_ms"] = cfg.max_latency_ms
+    data["stats"]["sort_by_latency"] = cfg.sort_by_latency
 
     atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
