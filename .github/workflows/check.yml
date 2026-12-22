@@ -10,15 +10,15 @@ on:
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
+        description: '最多检测多少个节点 (默认 150 保护 CF 免费额度，0 = 全部)'
         required: false
-        default: '150'
+        default: '0'
       concurrency:
-        description: '并发数（建议 16–24，过高易触发 Worker 限流）'
+        description: '并发数 (建议 16-24，过高易触发 Worker 限流)'
         required: false
         default: '20'
       timeout:
-        description: '单节点检测超时（秒）'
+        description: '单节点检测超时 (秒)'
         required: false
         default: '25'
 
@@ -28,8 +28,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: gate-check
-  cancel-in-progress: false
+  group: vpn-gate-check
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -37,33 +37,32 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
-          cache: pip
+          python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Validate worker secret
-        env:
-          DOMAIN: ${{ secrets.DOMAIN }}
         run: |
-          if [ -z "${DOMAIN}" ]; then
-            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
-            exit 1
-          fi
-          echo "检测域名已配置：${DOMAIN}"
+          pip install --upgrade pip
+          pip install requests
+
+      - name: Check Python syntax
+        run: python -m py_compile vpngate.py
 
       - name: Run pipeline
         env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
+          CF_CHECK_URL: ${{ vars.CF_CHECK_URL }}
+          CF_DO_CHECK_URL: ${{ vars.CF_DO_CHECK_URL }}
+          CF_CHECK_TOKEN: ${{ vars.CF_CHECK_TOKEN }}
+          # Worker 自定义域名可选（如果你给 Worker 绑定了自定义域名，例：check.abc.workers.dev）
+          CF_WORKER_HOST: ${{ vars.CF_WORKER_HOST }}
+          # 节点数量多时，将下面默认 '150' 改为 '0' 即可全量检测
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           CHECK_RETRIES: '1'
           EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
@@ -98,14 +97,14 @@ jobs:
                 exit 0
                 ;;
               *)
-                echo "::error::自动启用 Pages 失败（HTTP ${create}）。请打开仓库 Settings → Pages，把 Source 选为 GitHub Actions，然后重新运行本工作流。"
+                echo "::error::自动启用 Pages 失败 (HTTP ${create})。请打开仓库 Settings → Pages，把 Source 选为 GitHub Actions，然后重新运行本工作流。"
                 cat /tmp/pages-create.json 2>/dev/null || true
                 exit 1
                 ;;
             esac
           fi
 
-          echo "::error::查询 Pages 状态失败（HTTP ${status}），请检查仓库 Pages 设置或工作流权限。"
+          echo "::error::查询 Pages 状态失败 (HTTP ${status})，请检查仓库 Pages 设置或工作流权限。"
           cat /tmp/pages.json 2>/dev/null || true
           exit 1
 
@@ -134,5 +133,5 @@ jobs:
 
       - name: Show site URL
         run: |
-          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
-          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          echo "订阅地址: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
+          echo "仪表盘:   https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
