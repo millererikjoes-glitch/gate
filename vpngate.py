@@ -66,34 +66,28 @@ DEFAULT_OPTIMAL_API = ""
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 20 个三网优选域名（443）+ 10 个高稳 8443 端口变体；运行前由 Runner 直接做真 CF 探活过滤（零 Worker 额度）
+# 18 个经本地宽带直连实测低延迟（0.58s~0.90s）优选入口（9×443 + 9×8443）；运行前由 Runner 做真 CF 探活过滤
 DEFAULT_EDGE_HOSTS = [
-    # 443 优选域名（20 个三网优化核心池）
-    "mfa.gov.ua:443",
-    "saas.sin.fan:443",
-    "store.ubi.com:443",
-    "openai.com:443",
-    "cf.0sm.com:443",
-    "cf.877774.xyz:443",
-    "cdns.doon.eu.org:443",
-    "www.nexusmods.com:443",
-    "cf.090227.xyz:443",
+    # 443 优选域名（本地直连 3/3 稳定通过，0.58s~0.90s）
     "cloudflare.182682.xyz:443",
-    "cf.licdn.top:443",
-    "freeyx.cloudflare88.eu.org:443",
-    "bestcf.onecf.eu.org:443",
-    "icook.tw:443",
-    "www.csgo.com:443",
+    "malaysia.com:443",
     "ip.sb:443",
-    # 8443 优选域名（与 443 交替分配，降低单端口拥堵与封锁风险）
-    "saas.sin.fan:8443",
+    "www.gov.se:443",
+    "time.is:443",
+    "japan.com:443",
+    "singapore.com:443",
+    "russia.com:443",
+    "cfip.1323123.xyz:443",
+    # 8443 优选域名（与 443 交替分配，降低单端口拥堵风险）
+    "malaysia.com:8443",
+    "japan.com:8443",
+    "www.gov.se:8443",
     "cloudflare.182682.xyz:8443",
-    "cf.877774.xyz:8443",
-    "cf.0sm.com:8443",
-    "openai.com:8443",
-    "www.visa.com.sg:8443",
-    "icook.tw:8443",
+    "singapore.com:8443",
+    "russia.com:8443",
+    "cfip.1323123.xyz:8443",
     "ip.sb:8443",
+    "time.is:8443",
 ]
 
 NON_TLS_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
@@ -1004,46 +998,65 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     return endpoints
 
 
-def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int | None]:
-    """执行 TCP/TLS + /cdn-cgi/trace 校验，剔除失联或已脱离 Cloudflare 的优选入口。"""
-    host, port = split_host_port(endpoint, 443)
-    is_ip = _is_ip_literal(host)
-    # 使用入口自身域名做 SNI/Host 校验（不能使用 workers.dev，否则第三方 CF 域会拒绝 SNI）
-    sni = None if is_ip else host
-    req_host = "cloudflare.com" if is_ip else host
+def _probe_cf_trace_once(host: str, port: int, sni: str | None, req_host: str, timeout: float) -> str:
     req = (
         f"GET /cdn-cgi/trace HTTP/1.1\r\n"
         f"Host: {req_host}\r\n"
         f"User-Agent: Mozilla/5.0\r\n"
         f"Connection: close\r\n\r\n"
     ).encode("ascii", errors="ignore")
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        if port not in NON_TLS_PORTS:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with ctx.wrap_socket(sock, server_hostname=sni) as tls_sock:
+                tls_sock.sendall(req)
+                return _recv_http_sample(tls_sock)
+        sock.sendall(req)
+        return _recv_http_sample(sock)
+
+
+def _is_cf_trace_ok(raw: str) -> bool:
+    first_line = raw.splitlines()[0].lower() if raw else ""
+    lower = raw.lower()
+    return ("colo=" in lower) or (
+        "200 ok" in first_line and ("cf-ray:" in lower or "server: cloudflare" in lower)
+    )
+
+
+def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int | None]:
+    """执行 TCP/TLS + /cdn-cgi/trace 校验，剔除失联或已脱离 Cloudflare 的优选入口。"""
+    host, port = split_host_port(endpoint, 443)
+    is_ip = _is_ip_literal(host)
+    # 先用入口自身域名做 SNI/Host 校验；若是纯优选 IP 聚合域名（未建站，返回非 403 或 SSL 握手失败），
+    # 再回退用 cloudflare.com 做二次校验，确认其解析到的 IP 确实是可用 Cloudflare 节点。
+    sni = None if is_ip else host
+    req_host = "cloudflare.com" if is_ip else host
 
     t0 = time.monotonic()
+    raw = ""
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            if port not in NON_TLS_PORTS:
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                with ctx.wrap_socket(sock, server_hostname=sni) as tls_sock:
-                    tls_sock.sendall(req)
-                    raw = _recv_http_sample(tls_sock)
-            else:
-                sock.sendall(req)
-                raw = _recv_http_sample(sock)
-
+        raw = _probe_cf_trace_once(host, port, sni, req_host, timeout)
+        if _is_cf_trace_ok(raw):
+            return endpoint, port, True, int((time.monotonic() - t0) * 1000)
         first_line = raw.splitlines()[0].lower() if raw else ""
-        lower = raw.lower()
-        is_cf = ("colo=" in lower) or (
-            "200 ok" in first_line and ("cf-ray:" in lower or "server: cloudflare" in lower)
-        )
-        if not is_cf:
+        if " 403 " in first_line or first_line.endswith(" 403"):
             return endpoint, port, False, None
-        ms = int((time.monotonic() - t0) * 1000)
-        return endpoint, port, True, ms
     except Exception:  # noqa: BLE001
-        return endpoint, port, False, None
+        if is_ip:
+            return endpoint, port, False, None
+
+    if not is_ip:
+        t1 = time.monotonic()
+        try:
+            raw2 = _probe_cf_trace_once(host, port, "cloudflare.com", "cloudflare.com", timeout)
+            if _is_cf_trace_ok(raw2):
+                return endpoint, port, True, int((time.monotonic() - t1) * 1000)
+        except Exception:  # noqa: BLE001
+            pass
+    return endpoint, port, False, None
 
 
 def _recv_http_sample(sock: socket.socket, limit: int = 4096) -> str:
