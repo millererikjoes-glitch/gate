@@ -90,6 +90,23 @@ DEFAULT_EDGE_HOSTS = [
     "time.is:8443",
 ]
 
+# 稀缺地区（US / HK / CA / SG 等）初始种子记忆池：用于首次运行捞回已从 VPN Gate 随机 100 条列表中轮换隐藏但仍在线的家宽节点
+SEED_HISTORY_NODES: tuple[tuple[str, int, str, str], ...] = (
+    ("vpn801494251.opengw.net", 1929, "United States", "US"),
+    ("vpn728385403.opengw.net", 1949, "United States", "US"),
+    ("vpn991772544.opengw.net", 1632, "United States", "US"),
+    ("vpn435819101.opengw.net", 1845, "United States", "US"),
+    ("vpn687236425.opengw.net", 1976, "United States", "US"),
+    ("vpn591337875.opengw.net", 1556, "United States", "US"),
+    ("vpn783399234.opengw.net", 995, "United States", "US"),
+    ("vpn199996561.opengw.net", 1417, "United States", "US"),
+    ("vpn687726550.opengw.net", 1495, "United States", "US"),
+    ("vpn986755484.opengw.net", 1852, "Hong Kong", "HK"),
+    ("vpn320086889.opengw.net", 1886, "Canada", "CA"),
+)
+
+ABUNDANT_COUNTRIES = {"JP", "KR"}
+
 NON_TLS_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
 
 # 明确属于永久性失败或限流的特征：命中则不再重试，避免白耗 Cloudflare Worker 额度
@@ -373,6 +390,9 @@ class Config:
     include_countries: tuple[str, ...] = ()
     max_latency_ms: int = 0
     sort_by_latency: bool = False
+    carryover_history: bool = True
+    history_ttl_hours: int = 72
+    history_url: str = ""
 
     @staticmethod
     def _parse_country_list(raw: str) -> tuple[str, ...]:
@@ -439,6 +459,9 @@ class Config:
             include_countries=cls._parse_country_list(os.environ.get("INCLUDE_COUNTRIES", "")),
             max_latency_ms=_env_int("MAX_LATENCY_MS", 0, minimum=0),
             sort_by_latency=_env_bool("SORT_BY_LATENCY", False),
+            carryover_history=_env_bool("CARRYOVER_HISTORY", True),
+            history_ttl_hours=_env_int("HISTORY_TTL_HOURS", 72, minimum=1),
+            history_url=os.environ.get("HISTORY_URL", "").strip(),
         )
 
 
@@ -744,18 +767,259 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
 
 
 def prioritize(nodes: list[Node], priority_countries: tuple[str, ...] = ()) -> list[Node]:
-    """优先排入指定国家/地区，再按 Ping 升序、Score 降序预排序。"""
+    """优先排入指定国家/地区（其中候选少于 20 个的稀缺地区如 US/SG/HK 绝对置顶防截断），再按 Ping 升序、Score 降序预排序。"""
     prio = {c.upper() for c in priority_countries}
+    cc_counts: dict[str, int] = {}
+    for n in nodes:
+        cc = (n.country_code or "").upper()
+        cc_counts[cc] = cc_counts.get(cc, 0) + 1
+
+    def _tier(n: Node) -> int:
+        if not prio:
+            return 1
+        cc = (n.country_code or "").upper()
+        if cc in prio:
+            return 0 if cc_counts.get(cc, 0) < 20 else 1
+        return 2
+
     return sorted(
         nodes,
         key=lambda n: (
-            0 if (prio and (n.country_code or "").upper() in prio) else 1,
+            _tier(n),
             n.ping is None,
             n.ping or 0,
             -(n.score or 0),
             n.host,
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# 72 小时历史家宽滚雪球记忆池（解决 VPN Gate 每次只随机吐 100 条导致稀缺 US/SG/HK 节点被误丢的问题）
+# ---------------------------------------------------------------------------
+def _derive_pages_sibling_url(nodes_url: str, filename: str) -> str:
+    if not nodes_url or "<" in nodes_url or not nodes_url.endswith("/nodes.txt"):
+        return ""
+    return nodes_url[: -len("nodes.txt")] + filename
+
+
+def load_history_pool(cfg: Config, session: requests.Session, now_ts: int | None = None) -> dict[str, dict[str, Any]]:
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    ttl_s = max(3600, cfg.history_ttl_hours * 3600)
+    pool: dict[str, dict[str, Any]] = {}
+
+    hist_url = cfg.history_url or _derive_pages_sibling_url(cfg.nodes_url, "history_pool.json")
+    loaded_remote = False
+    if hist_url:
+        sep = "&" if "?" in hist_url else "?"
+        try:
+            resp = session.get(f"{hist_url}{sep}t={now}", timeout=min(cfg.http_timeout, 12))
+            if resp.status_code == 200:
+                payload = resp.json()
+                entries = payload.get("nodes", []) if isinstance(payload, dict) else []
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    host = str(item.get("host") or "").strip().lower()
+                    port = int(item.get("port") or 0)
+                    if not host or not (1 <= port <= 65535):
+                        continue
+                    last_ok = int(item.get("last_ok_ts") or 0)
+                    streak = int(item.get("fail_streak") or 0)
+                    ever_ok = bool(item.get("ever_ok", True))
+                    cc = str(item.get("country_code") or "").strip().upper()
+                    max_streak = 3 if cc in ABUNDANT_COUNTRIES else (24 if ever_ok else 6)
+                    if now - last_ok <= ttl_s and streak <= max_streak:
+                        pool[f"{host}:{port}"] = {
+                            "host": host,
+                            "port": port,
+                            "ip": str(item.get("ip") or ""),
+                            "country": str(item.get("country") or cc),
+                            "country_code": cc,
+                            "last_ok_ts": last_ok,
+                            "fail_streak": streak,
+                            "ever_ok": ever_ok,
+                            "latency_ms": item.get("latency_ms"),
+                            "residential": item.get("residential") or "unknown",
+                        }
+                loaded_remote = True
+                log("HISTORY POOL", f"从远端记忆池加载 {len(pool)} 个未过期历史候选")
+        except Exception as exc:  # noqa: BLE001
+            log("HISTORY POOL", f"远端 history_pool.json 读取跳过 ({exc})")
+
+    # 首次尚未生成 history_pool.json 时，自动从线上现有 data.json 继承上一轮全部存活节点
+    if not loaded_remote and not cfg.history_url:
+        data_url = _derive_pages_sibling_url(cfg.nodes_url, "data.json")
+        if data_url:
+            try:
+                resp = session.get(f"{data_url}?t={now}", timeout=min(cfg.http_timeout, 12))
+                if resp.status_code == 200:
+                    prev_data = resp.json()
+                    for cc, grp in (prev_data.get("countries") or {}).items():
+                        for n in grp.get("nodes") or []:
+                            host = str(n.get("host") or "").strip().lower()
+                            port = int(n.get("port") or 0)
+                            if not host or not (1 <= port <= 65535):
+                                continue
+                            cc_up = str(cc).upper()
+                            if cc_up in ABUNDANT_COUNTRIES and n.get("residential") != "residential":
+                                continue
+                            key = f"{host}:{port}"
+                            pool.setdefault(
+                                key,
+                                {
+                                    "host": host,
+                                    "port": port,
+                                    "ip": str(n.get("ip") or ""),
+                                    "country": str(grp.get("name") or cc_up),
+                                    "country_code": cc_up,
+                                    "last_ok_ts": now - 1800,
+                                    "fail_streak": 0,
+                                    "ever_ok": True,
+                                    "latency_ms": n.get("latency_ms"),
+                                    "residential": n.get("residential") or "residential",
+                                },
+                            )
+                    log("HISTORY POOL", f"首次引导从线上 data.json 继承 {len(pool)} 个存活节点")
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 注入内置稀缺种子（仅在未人工指定测试 HISTORY_URL 时注入）
+    if not cfg.history_url:
+        seeded = 0
+        for host, port, country, cc in SEED_HISTORY_NODES:
+            key = f"{host}:{port}"
+            if key not in pool:
+                pool[key] = {
+                    "host": host,
+                    "port": port,
+                    "ip": "",
+                    "country": country,
+                    "country_code": cc,
+                    "last_ok_ts": now - 3600,
+                    "fail_streak": 0,
+                    "ever_ok": False,
+                    "latency_ms": None,
+                    "residential": "residential",
+                }
+                seeded += 1
+        if seeded:
+            log("HISTORY POOL", f"合并内置稀缺种子 {seeded} 个，当前历史池共 {len(pool)} 个")
+    return pool
+
+
+def history_to_nodes(pool: dict[str, dict[str, Any]]) -> list[Node]:
+    out: list[Node] = []
+    for item in pool.values():
+        lat = item.get("latency_ms")
+        ping_est = int(lat // 20) if isinstance(lat, (int, float)) and lat > 0 else 50
+        out.append(
+            Node(
+                host=item["host"],
+                port=int(item["port"]),
+                ip=item.get("ip") or "",
+                country=item.get("country") or item.get("country_code") or "",
+                country_code=str(item.get("country_code") or "").upper(),
+                ping=ping_est,
+                score=100000,
+            )
+        )
+    return out
+
+
+def update_history_pool(
+    prev_pool: dict[str, dict[str, Any]],
+    results: list[dict[str, Any]],
+    raw_sstp_nodes: list[Node],
+    cfg: Config,
+    now_ts: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    ttl_s = max(3600, cfg.history_ttl_hours * 3600)
+    updated: dict[str, dict[str, Any]] = dict(prev_pool)
+
+    for r in results:
+        host = str(r.get("host") or "").strip().lower()
+        port = int(r.get("port") or 0)
+        if not host or not (1 <= port <= 65535):
+            continue
+        key = f"{host}:{port}"
+        cc = str(r.get("country_code") or updated.get(key, {}).get("country_code") or "").strip().upper()
+        country = str(r.get("country") or updated.get(key, {}).get("country") or cc)
+        if r.get("success"):
+            updated[key] = {
+                "host": host,
+                "port": port,
+                "ip": str(r.get("ip") or updated.get(key, {}).get("ip") or ""),
+                "country": country,
+                "country_code": cc,
+                "last_ok_ts": now,
+                "fail_streak": 0,
+                "ever_ok": True,
+                "latency_ms": r.get("latency_ms"),
+                "residential": r.get("residential") or "unknown",
+            }
+        elif key in updated and not r.get("worker_error") and not r.get("rate_limited"):
+            entry = dict(updated[key])
+            entry["fail_streak"] = int(entry.get("fail_streak") or 0) + 1
+            updated[key] = entry
+
+    # 把本轮源站新出现的稀缺地区（非 JP/KR）候选也记入记忆池，防止偶发繁忙漏掉
+    for n in raw_sstp_nodes:
+        cc = (n.country_code or "").upper()
+        if not cc or cc in ABUNDANT_COUNTRIES:
+            continue
+        key = f"{n.host}:{n.port}"
+        if key not in updated:
+            updated[key] = {
+                "host": n.host,
+                "port": int(n.port),
+                "ip": n.ip,
+                "country": n.country or cc,
+                "country_code": cc,
+                "last_ok_ts": now,
+                "fail_streak": 1,
+                "ever_ok": False,
+                "latency_ms": None,
+                "residential": "unknown",
+            }
+
+    # 按国家配额与过期规则裁剪，防止日韩海量节点挤占检测额度
+    by_cc: dict[str, list[dict[str, Any]]] = {}
+    for entry in updated.values():
+        cc = str(entry.get("country_code") or "").upper()
+        last_ok = int(entry.get("last_ok_ts") or 0)
+        streak = int(entry.get("fail_streak") or 0)
+        ever_ok = bool(entry.get("ever_ok", True))
+        if now - last_ok > ttl_s:
+            continue
+        if cc in ABUNDANT_COUNTRIES:
+            lat = entry.get("latency_ms")
+            if not ever_ok or streak > 2 or entry.get("residential") != "residential":
+                continue
+            if lat is not None and int(lat) > 3200:
+                continue
+        else:
+            max_streak = 24 if ever_ok else 6
+            if streak > max_streak:
+                continue
+        by_cc.setdefault(cc, []).append(entry)
+
+    final_pool: dict[str, dict[str, Any]] = {}
+    for cc, items in by_cc.items():
+        items.sort(
+            key=lambda e: (
+                int(e.get("fail_streak") or 0),
+                not bool(e.get("ever_ok", True)),
+                e.get("latency_ms") is None,
+                e.get("latency_ms") or 99999,
+                -int(e.get("last_ok_ts") or 0),
+            )
+        )
+        cap = 25 if cc in ABUNDANT_COUNTRIES else 80
+        for item in items[:cap]:
+            final_pool[f"{item['host']}:{item['port']}"] = item
+    return final_pool
 
 
 # ---------------------------------------------------------------------------
@@ -1330,7 +1594,10 @@ def atomic_write_text(path: str, text: str) -> None:
 
 
 def write_outputs(
-    data: dict[str, Any], cfg: Config, edge_hosts: list[str]
+    data: dict[str, Any],
+    cfg: Config,
+    edge_hosts: list[str],
+    history_pool: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, str, str, str]:
     os.makedirs(cfg.public_dir, exist_ok=True)
     data_path = os.path.join(cfg.public_dir, "data.json")
@@ -1376,6 +1643,17 @@ def write_outputs(
         cc_text = build_nodes_text(data, edge_hosts, cfg, only_countries=(cc,))
         if cc_text.strip():
             atomic_write_text(os.path.join(cfg.public_dir, f"nodes_{cc}.txt"), cc_text)
+    if history_pool is not None:
+        hist_payload = {
+            "updated_at": data.get("generated_at"),
+            "ttl_hours": cfg.history_ttl_hours,
+            "count": len(history_pool),
+            "nodes": list(history_pool.values()),
+        }
+        atomic_write_text(
+            os.path.join(cfg.public_dir, "history_pool.json"),
+            json.dumps(hist_payload, ensure_ascii=False, separators=(",", ":")),
+        )
     return data_path, html_path, nodes_path, nodes_text
 
 
@@ -1449,7 +1727,17 @@ def main() -> None:
     if sstp_count == 0:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
-    unique_nodes = prioritize(dedupe_nodes(sstp_nodes), cfg.priority_countries)
+    use_history = cfg.carryover_history and (bool(cfg.history_url) or not _is_loopback_url(cfg.worker_base))
+    prev_history: dict[str, dict[str, Any]] = {}
+    fresh_keys = {(n.host, n.port) for n in sstp_nodes}
+    if use_history:
+        prev_history = load_history_pool(cfg, api_session)
+        hist_nodes = history_to_nodes(prev_history)
+        merged_candidates = dedupe_nodes(list(sstp_nodes) + hist_nodes)
+    else:
+        merged_candidates = dedupe_nodes(sstp_nodes)
+
+    unique_nodes = prioritize(merged_candidates, cfg.priority_countries)
     if cfg.priority_countries:
         log("CONFIG", f"优先检测地区: {', '.join(cfg.priority_countries)}")
     if cfg.include_countries:
@@ -1514,7 +1802,22 @@ def main() -> None:
         worker_requests=worker_requests,
     )
 
-    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
+    next_history: dict[str, dict[str, Any]] | None = None
+    if use_history:
+        rescued = [
+            r for r in success
+            if (str(r.get("host") or "").lower(), int(r.get("port") or 0)) not in fresh_keys
+        ]
+        next_history = update_history_pool(prev_history, results, sstp_nodes, cfg)
+        data["stats"]["history_loaded"] = len(prev_history)
+        data["stats"]["history_rescued"] = len(rescued)
+        data["stats"]["history_saved"] = len(next_history)
+        log(
+            "HISTORY POOL",
+            f"本轮从历史记忆池额外捞回存活节点 {len(rescued)} 个，更新写入记忆池 {len(next_history)} 个",
+        )
+
+    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, next_history)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log("RESULT", f"可用出口 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
     log("WEBSITE", f"生成 {_display_path(data_path)}")
